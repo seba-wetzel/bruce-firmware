@@ -15,6 +15,22 @@ static void shuffleChannels(uint8_t *arr, size_t count) {
     }
 }
 
+static void configureJammerRadio(RF24 &radio, uint8_t channel) {
+    radio.setPALevel(RF24_PA_MAX);
+    radio.setAddressWidth(5);
+    radio.setPayloadSize(2);
+    if (!radio.setDataRate(RF24_2MBPS)) {
+        Serial.println("Failed to set data rate to 2Mbps, trying 1Mbps");
+        if (!radio.setDataRate(RF24_1MBPS)) {
+            Serial.println("Failed to set data rate to 1Mbps, trying 250kbps");
+            if (!radio.setDataRate(RF24_250KBPS)) {
+                Serial.println("Failed to set data rate to 250kbps, giving up");
+            }
+        }
+    }
+    radio.startConstCarrier(RF24_PA_MAX, channel);
+}
+
 void nrf_jammer() {
     int OnX = 0;
     uint8_t hopping_mode = 0; // 0: sequential, 1: random
@@ -87,7 +103,7 @@ void nrf_jammer() {
         {"Full        ", full_channels,      sizeof(full_channels) / sizeof(full_channels[0])          }
     };
 
-    if (nrf_start(mode)) {
+    if (nrf_startMulti(mode)) {
 
         int modeIndex = 0;
         int hopIndex = 0;
@@ -97,17 +113,12 @@ void nrf_jammer() {
         unsigned long jamStartMs = millis();
         uint8_t shuffled_idx[124];
         if (CHECK_NRF_SPI(mode)) {
-            NRFradio.setPALevel(RF24_PA_MAX);
-            NRFradio.startConstCarrier(RF24_PA_MAX, 50);
-            NRFradio.setAddressWidth(5);
-            NRFradio.setPayloadSize(2);
-            if (!NRFradio.setDataRate(RF24_2MBPS)) {
-                Serial.println("Failed to set data rate to 2Mbps, trying 1Mbps");
-                if (!NRFradio.setDataRate(RF24_1MBPS)) {
-                    Serial.println("Failed to set data rate to 1Mbps, trying 250kbps");
-                    if (!NRFradio.setDataRate(RF24_250KBPS)) {
-                        Serial.println("Failed to set data rate to 250kbps, giving up");
-                    }
+            NRFOnline = (int)nrf_radioCount();
+            for (size_t i = 0; i < nrf_radioCount(); ++i) {
+                RF24 *radio = nrf_getRadio(i);
+                if (radio) {
+                    constexpr size_t testChannelCount = sizeof(Test_channels) / sizeof(Test_channels[0]);
+                    configureJammerRadio(*radio, Test_channels[i % testChannelCount]);
                 }
             }
         }
@@ -168,7 +179,6 @@ void nrf_jammer() {
                 hopIndex = 0;
                 need_reshuffle = true;
             }
-            uint8_t ch_idx;
             if (hopping_mode == 1) {
                 if (need_reshuffle) {
                     size_t cnt = modes[modeIndex].count;
@@ -176,11 +186,21 @@ void nrf_jammer() {
                     shuffleChannels(shuffled_idx, cnt);
                     need_reshuffle = false;
                 }
-                ch_idx = shuffled_idx[hopIndex];
-            } else {
-                ch_idx = hopIndex;
             }
-            if (CHECK_NRF_SPI(mode)) { NRFradio.setChannel(modes[modeIndex].channels[ch_idx]); }
+            if (CHECK_NRF_SPI(mode)) {
+                const size_t radioCount = nrf_radioCount();
+                const size_t channelCount = modes[modeIndex].count;
+                for (size_t radioIndex = 0; radioIndex < radioCount; ++radioIndex) {
+                    // Spread active radios across the selected channel list. All
+                    // radios advance together while keeping their phase offset.
+                    size_t offset = channelCount * radioIndex / radioCount;
+                    size_t radioHopIndex = (hopIndex + offset) % channelCount;
+                    uint8_t radioChannelIndex =
+                        hopping_mode == 1 ? shuffled_idx[radioHopIndex] : radioHopIndex;
+                    RF24 *radio = nrf_getRadio(radioIndex);
+                    if (radio) radio->setChannel(modes[modeIndex].channels[radioChannelIndex]);
+                }
+            }
 
             if (check(NextPress)) {
                 modeIndex++;
@@ -206,11 +226,7 @@ void nrf_jammer() {
             }
         }
 
- if (CHECK_NRF_SPI(mode)) {
-            NRFradio.stopConstCarrier();
-            digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
-
-        }
+        if (CHECK_NRF_SPI(mode)) { nrf_stopMulti(); }
         if ((CHECK_NRF_UART(mode)) || (CHECK_NRF_BOTH(mode))) { NRFSerial.println("OFF"); }
 
         if (safetyTimeoutReached) { displayWarning("Safety timeout (30s) reached", true); }

@@ -8,11 +8,19 @@
 
 void NRF24Menu::optionsMenu() {
     options.clear();
+
+    const bool radiosFound = nrf_startMulti(NRF_MODE_SPI);
+    const String radioStatus = nrf_radioStatus();
+    if (radiosFound) nrf_stopMulti();
+
+    options.push_back({"Radios: " + radioStatus, [radioStatus]() {
+                           displayInfo("NRF24 detected: " + radioStatus, true);
+                       }});
     options.push_back({"Information", nrf_info});
     options.push_back({"Spectrum", nrf_spectrum});
-    #if !defined(LITE_VERSION)
+#if !defined(LITE_VERSION)
     options.push_back({"MouseJack", nrf_mousejack});
-    #endif
+#endif
     options.push_back({"NRF Jammer", nrf_jammer});
 
     if (!bruceConfigPins.NRF24_presets.empty())
@@ -36,13 +44,10 @@ void NRF24Menu::configMenu() {
 
     options.clear();
     for (size_t i = 0; i < bruceConfigPins.NRF24_presets.size(); i++) {
-        options.push_back(
-            {bruceConfigPins.NRF24_presets[i].label,
-             [this, i]() {
-                 bruceConfigPins.setNrf24Pins(bruceConfigPins.NRF24_presets[i].pins);
-                 bruceConfigPins.setCC1101Pins(bruceConfigPins.NRF24_presets[i].pins);
-             }}
-        );
+        options.push_back({bruceConfigPins.NRF24_presets[i].label, [this, i]() {
+                               bruceConfigPins.setNrf24Pins(bruceConfigPins.NRF24_presets[i].pins);
+                               bruceConfigPins.setCC1101Pins(bruceConfigPins.NRF24_presets[i].pins);
+                           }});
     }
     options.push_back({"Back", [this]() { optionsMenu(); }});
 

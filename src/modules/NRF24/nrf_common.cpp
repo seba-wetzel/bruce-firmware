@@ -6,6 +6,38 @@ RF24 NRFradio(bruceConfigPins.NRF24_bus.io0, bruceConfigPins.NRF24_bus.cs);
 HardwareSerial NRFSerial = HardwareSerial(2); // Uses UART2 for External NRF's
 SPIClass *NRFSPI;
 
+// Cardputer ADV EXT-header wiring. All three radios share SCK/MISO/MOSI,
+// while CE and CSN remain independent:
+//   A: CE=4,  CSN=6 (NRFradio / configured Bruce pins)
+//   B: CE=13, CSN=3
+//   C: CE=15, CSN=5
+// The extra instances are only probed when the configured primary bus matches
+// the ADV wiring, so Cardputer Classic and every other Bruce target remain on
+// the single-radio path.
+#if defined(ARDUINO_M5STACK_CARDPUTER)
+extern bool UseTCA8418; // Set by the board's ADV keyboard probe during setup.
+static constexpr gpio_num_t NRF24_B_CE = GPIO_NUM_13;
+static constexpr gpio_num_t NRF24_B_CSN = GPIO_NUM_3;
+static constexpr gpio_num_t NRF24_C_CE = GPIO_NUM_15;
+static constexpr gpio_num_t NRF24_C_CSN = GPIO_NUM_5;
+static RF24 NRFradioB(NRF24_B_CE, NRF24_B_CSN);
+static RF24 NRFradioC(NRF24_C_CE, NRF24_C_CSN);
+#endif
+
+static RF24 *activeRadios[3] = {nullptr, nullptr, nullptr};
+static size_t activeRadioCount = 0;
+static bool detectedRadios[3] = {false, false, false};
+
+static bool isCardputerAdvNrfWiring() {
+#if defined(ARDUINO_M5STACK_CARDPUTER)
+    return UseTCA8418 && bruceConfigPins.NRF24_bus.sck == GPIO_NUM_40 &&
+           bruceConfigPins.NRF24_bus.miso == GPIO_NUM_39 && bruceConfigPins.NRF24_bus.mosi == GPIO_NUM_14 &&
+           bruceConfigPins.NRF24_bus.cs == GPIO_NUM_6 && bruceConfigPins.NRF24_bus.io0 == GPIO_NUM_4;
+#else
+    return false;
+#endif
+}
+
 void nrf_info() {
     tft.fillScreen(bruceConfig.bgColor);
     tft.setTextSize(FM);
@@ -52,8 +84,9 @@ bool nrf_start(NRF24_MODE mode) {
     digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
     delay(5); // Let pins settle before SPI traffic
 
-    NRFSPI =
-        acquireSPIBus(bruceConfigPins.NRF24_bus.sck, bruceConfigPins.NRF24_bus.miso, bruceConfigPins.NRF24_bus.mosi);
+    NRFSPI = acquireSPIBus(
+        bruceConfigPins.NRF24_bus.sck, bruceConfigPins.NRF24_bus.miso, bruceConfigPins.NRF24_bus.mosi
+    );
     if (!NRFSPI) {
         Serial.println("No hardware SPI bus available for NRF24, falling back to default SPI");
         NRFSPI = &SPI;
@@ -70,6 +103,102 @@ bool nrf_start(NRF24_MODE mode) {
         return false;
     }
     return result;
+}
+
+bool nrf_startMulti(NRF24_MODE mode) {
+    activeRadioCount = 0;
+    for (RF24 *&radio : activeRadios) radio = nullptr;
+    for (bool &detected : detectedRadios) detected = false;
+
+#if defined(ARDUINO_M5STACK_CARDPUTER)
+    const bool useAdvRadios = CHECK_NRF_SPI(mode) && isCardputerAdvNrfWiring();
+    if (useAdvRadios) {
+        // Deselect the optional radios before the primary radio sends its first
+        // SPI command. This avoids a floating CSN making two devices answer at
+        // once when the three-radio adapter has no external CSN pull-ups.
+        const gpio_num_t cePins[] = {NRF24_B_CE, NRF24_C_CE};
+        const gpio_num_t csnPins[] = {NRF24_B_CSN, NRF24_C_CSN};
+        for (gpio_num_t pin : csnPins) {
+            pinMode(pin, OUTPUT);
+            digitalWrite(pin, HIGH);
+        }
+        for (gpio_num_t pin : cePins) {
+            pinMode(pin, OUTPUT);
+            digitalWrite(pin, LOW);
+        }
+        delay(5);
+    }
+#endif
+
+    const bool primaryStarted = nrf_start(mode);
+    if (!CHECK_NRF_SPI(mode)) return primaryStarted;
+    if (primaryStarted) {
+        activeRadios[activeRadioCount++] = &NRFradio;
+        detectedRadios[0] = true;
+    }
+
+#if defined(ARDUINO_M5STACK_CARDPUTER)
+    if (!useAdvRadios) return primaryStarted;
+
+    if (NRFradioB.begin(NRFSPI, NRF24_B_CE, NRF24_B_CSN)) {
+        activeRadios[activeRadioCount++] = &NRFradioB;
+        detectedRadios[1] = true;
+        Serial.println("NRF24 radio B detected (CE=13, CSN=3)");
+    } else {
+        digitalWrite(NRF24_B_CE, LOW);
+        digitalWrite(NRF24_B_CSN, HIGH);
+        Serial.println("NRF24 radio B not detected");
+    }
+
+    if (NRFradioC.begin(NRFSPI, NRF24_C_CE, NRF24_C_CSN)) {
+        activeRadios[activeRadioCount++] = &NRFradioC;
+        detectedRadios[2] = true;
+        Serial.println("NRF24 radio C detected (CE=15, CSN=5)");
+    } else {
+        digitalWrite(NRF24_C_CE, LOW);
+        digitalWrite(NRF24_C_CSN, HIGH);
+        Serial.println("NRF24 radio C not detected");
+    }
+#endif
+
+    return activeRadioCount > 0;
+}
+
+size_t nrf_radioCount() { return activeRadioCount; }
+
+RF24 *nrf_getRadio(size_t index) {
+    if (index >= activeRadioCount) return nullptr;
+    return activeRadios[index];
+}
+
+String nrf_radioStatus() {
+    String status;
+    status.reserve(3);
+    status += detectedRadios[0] ? 'A' : '-';
+    status += detectedRadios[1] ? 'B' : '-';
+    status += detectedRadios[2] ? 'C' : '-';
+    return status;
+}
+
+void nrf_stopMulti() {
+    for (size_t i = 0; i < activeRadioCount; ++i) {
+        RF24 *radio = activeRadios[i];
+        if (!radio) continue;
+        radio->stopConstCarrier();
+        radio->stopListening();
+        radio->powerDown();
+    }
+
+    digitalWrite(bruceConfigPins.NRF24_bus.io0, LOW);
+#if defined(ARDUINO_M5STACK_CARDPUTER)
+    if (isCardputerAdvNrfWiring()) {
+        digitalWrite(NRF24_B_CE, LOW);
+        digitalWrite(NRF24_C_CE, LOW);
+        digitalWrite(NRF24_B_CSN, HIGH);
+        digitalWrite(NRF24_C_CSN, HIGH);
+    }
+#endif
+    activeRadioCount = 0;
 }
 
 NRF24_MODE nrf_setMode() {

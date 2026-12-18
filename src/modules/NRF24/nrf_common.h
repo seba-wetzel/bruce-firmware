@@ -20,5 +20,14 @@ NRF24_MODE nrf_setMode();
 
 bool nrf_start(NRF24_MODE mode);
 
+// Starts the primary radio and, on Cardputer ADV's dedicated three-radio
+// wiring, probes the two optional radios as well. Other boards keep the
+// existing single-radio behaviour.
+bool nrf_startMulti(NRF24_MODE mode);
+size_t nrf_radioCount();
+RF24 *nrf_getRadio(size_t index);
+String nrf_radioStatus();
+void nrf_stopMulti();
+
 void nrf_info();
 #endif
